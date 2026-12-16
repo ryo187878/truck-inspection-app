@@ -1867,6 +1867,10 @@ async function syncAfterLogin(profile){
     try{
       cloudStatus("☁️ Firebase：権限確認中…");
       const profile=await loadUserProfile(user);
+      if(!useEmulator && profile.companyId==="kantotanami" && profile.officeId==="ibaraki"){
+        if(firebaseAuth.currentUser?.uid!==user.uid)return;
+        location.replace(new URL("./inspection-release/",location.href).href);return;
+      }
       saveLoginTenantContext(profile.companyId,profile.officeId);
       setCloudTenant(profile);
       window.firebaseUser=user; window.firebaseReady=true; window.firebaseProfile=profile;
