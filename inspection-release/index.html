@@ -519,6 +519,7 @@ main:has(#dispatchMasterPage.active){max-width:1700px}
     style="width:100%;box-sizing:border-box;"
   >
 </div>
+<div id="savedRecordActionStatus" class="small" role="status" aria-live="polite"></div>
 <div id="savedRecordList"></div>  
 </section>
 </div>
@@ -5136,6 +5137,7 @@ function renderSavedRecords(){
             : ""}
           <br>
           <span class="small">△ ${warn}件 / × ${ng}件</span>
+          ${window.firebaseReady&&window.firebaseProfile?.role==='admin'&&inspectionUiScope()&&inspectionHistoryId(r)?`<button type="button" class="clear" style="margin-top:8px;width:100%" data-inspection-id="${escapeHtml(r.id)}" data-inspection-scope="${escapeHtml(inspectionUiScope())}" data-inspection-epoch="${Number(window.inspectionUiEpoch||0)}" onclick="deleteSavedInspectionRecord(this)">🗑️ この点検記録を消去</button>`:''}
         </div>`;
       }).join("");
 
@@ -5159,7 +5161,33 @@ function renderSavedRecords(){
     `;
   }).join("");
 }
-async function deleteHistoryRecord(index){
+// ③の検索・日付順で変動する位置ではなく、記録IDで対象を確認して②と同じ消去経路へ渡す。
+const savedInspectionDeletePending=new Set();
+async function deleteSavedInspectionRecord(button){
+  const scope=inspectionUiScope(),epoch=window.inspectionUiEpoch||0;
+  const same=()=>scope&&window.firebaseReady&&window.firebaseProfile?.role==='admin'&&inspectionUiScope()===scope&&(window.inspectionUiEpoch||0)===epoch;
+  const id=button?.dataset?.inspectionId;
+  const feedback=message=>{const el=document.getElementById('savedRecordActionStatus');if(el)el.textContent=message;};
+  if(!same()||button?.dataset?.inspectionScope!==scope||button?.dataset?.inspectionEpoch!==String(epoch)||!inspectionHistoryId({id})){alert('管理者の認証・対象記録を確認して画面を更新してください。');return;}
+  if(window.navigator?.onLine===false){feedback('オフラインのため消去できません。接続後に再確認してください。');return;}
+  const pending=JSON.stringify([scope,epoch,id]);if(savedInspectionDeletePending.has(pending))return;
+  let index;
+  try{
+    const all=getRecords(),formal=inspectionFormalRows(all);
+    if(formal.filter(r=>r.id===id).length!==1)throw Error('承認済みの対象記録が見つかりません。');
+    index=all.findIndex(r=>r.id===id);
+    if(index<0)throw Error('点検記録が見つかりません。');
+  }catch(e){feedback(e.message+' 最新の点検記録を取得してください。');return;}
+  savedInspectionDeletePending.add(pending);button.disabled=true;feedback('');
+  try{
+    const outcome=await deleteHistoryRecord(index,id);
+    if(!same())return;
+    if(outcome==='deleted')feedback('点検記録の消去が確定しました。原本は消去済み状態で保持しています。');
+    else if(outcome==='unconfirmed')feedback('消去未確定です。最新の点検記録を取得し、結果を確認してください。');
+  }catch(e){if(same())feedback('消去結果を確認できません。最新の点検記録を取得して確認してください。');}
+  finally{savedInspectionDeletePending.delete(pending);button.disabled=false;}
+}
+async function deleteHistoryRecord(index,expectedSavedId){
   if(!window.firebaseReady||window.firebaseProfile?.role!=='admin'||!inspectionUiScope()){alert('管理者の認証と所属を確認してください。');return;}
   const records=getRecords();
   if(!Number.isInteger(index) || index<0 || index>=records.length){
@@ -5167,16 +5195,17 @@ async function deleteHistoryRecord(index){
     return;
   }
   const target=JSON.parse(JSON.stringify(records[index]));
+  if(expectedSavedId!==undefined&&(target.id!==expectedSavedId||!target.managerConfirmedAt||target.deletedAt)){alert('承認済みの対象記録が変わりました。最新の点検記録を確認してください。');return 'unconfirmed';}
   const scope=inspectionUiScope(),epoch=window.inspectionUiEpoch||0;
-  const detail=`点検日：${target.date||""}\n車両：${target.vehicle||""}\n運転者：${target.driver||""}\n\nこの点検記録を完全に消去しますか？\n※この操作は元に戻せません。`;
-  if(!window.confirm(detail)) return;
+  const detail=`点検日：${target.date||""}\n車両：${target.vehicle||""}\n運転者：${target.driver||""}\n\nこの点検記録を消去しますか？\n※一覧・以後のExcel出力から除外し、原本は消去済みとして保持します。\n※この操作は元に戻せません。`;
+  if(!window.confirm(detail)) return 'cancelled';
   // 履歴から消去した記録は「削除台帳」にIDを残す。
   // これにより、月間・日別Excelの元データ側に古いコピーが残っていても、
   // 今後のExcel出力には再登場しないようにする。
   if(!target.id){alert('記録IDを確認できません。正本を確認するまで消去を停止します。');return;}
   target.deletedAt=new Date().toISOString();
   try{const ack=await window.firebaseCloud.saveRecord(target);if(scope!==inspectionUiScope()||epoch!==(window.inspectionUiEpoch||0))return;if(ack?.id!==target.id||!ack.deletedAt)throw Error('消去結果不明');Object.assign(target,ack);}
-  catch(e){if(scope!==inspectionUiScope()||epoch!==(window.inspectionUiEpoch||0))return;document.getElementById('status').textContent='消去未確定です。元記録を保持しています。'+e.message;return;}
+  catch(e){if(scope!==inspectionUiScope()||epoch!==(window.inspectionUiEpoch||0))return;document.getElementById('status').textContent='消去未確定です。元記録を保持しています。'+e.message;return 'unconfirmed';}
   // ③点検記録に入っていた記録も、②で消去した時点で保存版から除外する。
   try{
     const saved=getSavedRecords();
@@ -5196,6 +5225,7 @@ async function deleteHistoryRecord(index){
   document.getElementById('status').textContent='点検記録の消去が確定しました。原本は削除済み状態で保持しています。';
   renderRecords();
   renderSavedRecords();
+  return 'deleted';
 }
 
 // 旧ボタンや保存データとの互換用
