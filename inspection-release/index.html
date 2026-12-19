@@ -1206,6 +1206,8 @@ main:has(#dispatchMasterPage.active){max-width:1700px}
     return window.TramoAuthContext.saveLoginContext(localStorage,companyId,officeId);
   }
   function getLoginTenantContext(){
+    // This production route is dedicated to kantotanami/ibaraki. A fresh iPhone web app has separate storage.
+    if(!useEmulator) return {companyId:"kantotanami",officeId:"ibaraki"};
     return window.TramoAuthContext.getLoginContext(localStorage);
   }
 
@@ -1972,7 +1974,7 @@ async function syncAfterLogin(profile){
     const currentAuth=()=>window.inspectionUiEpoch===authEpoch&&firebaseAuth.currentUser?.uid===user?.uid;
     window.TramoInspectionSaveNotice?.clearCompleted();
     if(window.registrationInProgress) return;
-    if(!useEmulator && (!user || registrationQrAccess)){
+    if(!useEmulator && registrationQrAccess){
       const home=new URL("../",location.href);
       if(registrationQrAccess)home.search=location.search;
       location.replace(home.href);return;
@@ -6541,7 +6543,7 @@ document.addEventListener("DOMContentLoaded",()=>{
 
 </script>
 <script src="./qrcode.min.js"></script>  
-<script>const INSTALL_APP_URL = new URL("../", location.href).href;
+<script>const INSTALL_APP_URL = new URL("./", location.href).href;
 
 window.addEventListener("DOMContentLoaded", () => {
   const qrBox = document.getElementById("installQrCode");
