@@ -1810,6 +1810,8 @@ async function syncAfterLogin(profile){
     const masterData=await window.firebaseCloud.loadMasterData();guard();
     localStorage.setItem("truck_drivers", JSON.stringify(Array.isArray(masterData.drivers)?masterData.drivers:[]));
     localStorage.setItem("truck_managers", JSON.stringify(Array.isArray(masterData.managers)?masterData.managers:[]));
+    // Rebuild the manager choices from this office's cloud master before restoring its draft.
+    if(typeof populateManagerSelect === "function") populateManagerSelect({preserveSelection:false});
     await window.firebaseCloud.loadInspectionMasterPolicy(cloudVehicles,Array.isArray(masterData.drivers)?masterData.drivers:[]);
 
     if(profile && profile.role==="driver"){
@@ -5004,11 +5006,14 @@ function renderRecords(){
   if(!arr.length){root.innerHTML='<div class="small">保存された点検記録はありません。</div>';return;}
   const managers=getManagers();
   // ①で保存した整備確認者を②の承認候補として初期選択する。承認は従来どおり明示操作が必要。
-  const managerOptions=r=>{
+  const selectedManagerIndex=r=>{
     const savedName=typeof r.managerConfirmedBy==="string"?r.managerConfirmedBy:"";
     const matches=managers.map((m,i)=>({m,i,name:typeof m==="string"?m:(m?.name||"")}))
       .filter(x=>savedName&&x.name===savedName);
-    const selectedIndex=matches.length===1&&matches[0].m?.active!==false?matches[0].i:-1;
+    return matches.length===1&&matches[0].m?.active!==false?matches[0].i:-1;
+  };
+  const managerOptions=r=>{
+    const selectedIndex=selectedManagerIndex(r);
     return '<option value="">確認者を選択</option>'+managers.map((m,i)=>{
       const name=typeof m==="string"?m:(m?.name||"");
       const role=typeof m==="string"?"":(m?.role||"");
@@ -5035,6 +5040,12 @@ function renderRecords(){
       </div>
     </div>`;
   }).join("");
+  // Apply the stored selection on the real select element as well as the HTML selected attribute.
+  for(const r of arr){
+    const historyIndex=all.findIndex(x=>String(x.id||"")===String(r.id||""));
+    const select=document.getElementById("confirmManager_"+historyIndex),selectedIndex=selectedManagerIndex(r);
+    if(select) select.value=selectedIndex>=0?String(selectedIndex):"";
+  }
 }
 
 function getSavedRecords(){
@@ -5633,14 +5644,27 @@ function validateInspectionCorrection(record){
   }
   return true;
 }
+function inspectionSelectedManager(){
+  const select=document.getElementById("managerConfirmPerson");
+  if(!select)return {ok:false,name:""};
+  const name=String(select.value||"");
+  const option=select.options?.[select.selectedIndex];
+  // A disagreement between the native mobile picker and the saved value must not silently become an empty name.
+  if(option&&String(option.value||"")!==name)return {ok:false,name:""};
+  if(!name)return {ok:true,name:""};
+  const matches=getManagers().filter(m=>(typeof m==="string"?m:m?.name)===name);
+  return {ok:matches.length===1&&matches[0]?.active!==false,name};
+}
 async function saveRecord(){
   if(window.TramoInspectionSaveNotice?.busy())return;
+  const managerChoice=inspectionSelectedManager();
+  if(!managerChoice.ok){alert("整備管理者の選択を確認できません。もう一度選択してください。入力内容は保持しています。");return;}
   const record={
     id:(crypto.randomUUID ? crypto.randomUUID() : ('R'+Date.now()+Math.random().toString(16).slice(2))),
     date:document.getElementById("date").value,
     vehicle:selectedVehicle(), driver:selectedDriver(),
     shaken:getSelectedShaken(), shakenConfirmed:!!document.getElementById("shakenConfirm").checked,
-    managerConfirmedBy:(document.getElementById("managerConfirmPerson")||{}).value||"",
+    managerConfirmedBy:managerChoice.name,
     managerConfirmedRole:"",
     results:{...results},
     overall:document.getElementById("overall").value,
@@ -5695,8 +5719,9 @@ async function saveRecord(){
     if(!same())return;
     inspectionApplyAck(stored);
     window.TramoInspectionUnique.complete(scope);
+    if(String(stored.managerConfirmedBy||"")!==managerChoice.name)throw Object.assign(Error('点検記録は保存済みですが整備管理者の保存結果が一致しません。再保存せず履歴を確認してください。'),{code:'inspection/manager-ack-mismatch'});
     notice.success(attempt);
-    document.getElementById('status').textContent='☁️ Firebaseへ保存しました（累計 '+getRecords().length+' 件）';
+    document.getElementById('status').textContent='☁️ Firebaseへ保存しました（累計 '+getRecords().length+' 件）／整備管理者：'+(managerChoice.name||'未選択');
     if(captured===inspectionDraftFingerprint()){resetAfterSave();window.InspectionDraftSession?.hold();window.scrollTo({top:0,behavior:'smooth'});}
   }catch(e){
     if(!same())return;
@@ -5705,7 +5730,7 @@ async function saveRecord(){
       document.getElementById('status').textContent=notice.DUPLICATE_MESSAGE;
       notice.duplicate(attempt,{unchanged:()=>same()&&captured===inspectionDraftFingerprint(),clear:inspectionClearResultsOnly});
     }else{
-      const message=cloudSaved?'保存は完了していますが端末反映を確認できません。入力を保持しています。履歴を確認してください。':(e.message||'保存に失敗しました。入力内容は保持しています。');
+      const message=e.code==='inspection/manager-ack-mismatch'?e.message:cloudSaved?'保存は完了していますが端末反映を確認できません。入力を保持しています。履歴を確認してください。':(e.message||'保存に失敗しました。入力内容は保持しています。');
       document.getElementById('status').textContent=message;notice.failure(attempt,message);
     }
   }finally{notice.finish(attempt);}
@@ -5870,12 +5895,14 @@ function renderManagers(){
       </div>
     </div>`).join("");
 }
-function populateManagerSelect(){
+function populateManagerSelect({preserveSelection=true}={}){
   const el=document.getElementById("managerConfirmPerson");
   if(!el) return;
+  const selected=preserveSelection?el.value:"";
   const managers=getManagers().filter(m=>m&&m.name&&m.active!==false);
   el.innerHTML='<option value="">選択しない</option>'+
     managers.map(m=>`<option value="${escapeAttr(m.name)}">${escapeHtml(m.name)}（${escapeHtml(m.role||"整備管理者")}）</option>`).join("");
+  if(selected&&managers.filter(m=>m.name===selected).length===1) el.value=selected;
 }
 
 function exportExcel(){return inspectionFreshReport(()=>JSON.stringify(['excelFrom','excelTo','excelVehicle'].map(id=>document.getElementById(id)?.value||'')),exportExcelFromSnapshot);}
