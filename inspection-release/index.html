@@ -5000,11 +5000,18 @@ function renderRecords(){
   const arr=view.records;
   if(!arr.length){root.innerHTML='<div class="small">保存された点検記録はありません。</div>';return;}
   const managers=getManagers();
-  const managerOptions='<option value="">確認者を選択</option>'+managers.map((m,i)=>{
-    const name=typeof m==="string"?m:(m.name||"");
-    const role=typeof m==="string"?"":(m.role||"");
-    return `<option value="${i}">${escapeHtml(name)}${role?`（${escapeHtml(role)}）`:''}</option>`;
-  }).join("");
+  // ①で保存した整備確認者を②の承認候補として初期選択する。承認は従来どおり明示操作が必要。
+  const managerOptions=r=>{
+    const savedName=typeof r.managerConfirmedBy==="string"?r.managerConfirmedBy:"";
+    const matches=managers.map((m,i)=>({m,i,name:typeof m==="string"?m:(m?.name||"")}))
+      .filter(x=>savedName&&x.name===savedName);
+    const selectedIndex=matches.length===1&&matches[0].m?.active!==false?matches[0].i:-1;
+    return '<option value="">確認者を選択</option>'+managers.map((m,i)=>{
+      const name=typeof m==="string"?m:(m?.name||"");
+      const role=typeof m==="string"?"":(m?.role||"");
+      return `<option value="${i}"${i===selectedIndex?" selected":""}>${escapeHtml(name)}${role?`（${escapeHtml(role)}）`:''}</option>`;
+    }).join("");
+  };
   root.innerHTML=arr.map((r,i)=>{
     const ng=Object.values(r.results||{}).filter(v=>v==="×").length;
     const warn=Object.values(r.results||{}).filter(v=>v==="△").length;
@@ -5018,7 +5025,7 @@ function renderRecords(){
       <span class="small">△ ${warn}件 / × ${ng}件</span>
       <div style="margin-top:10px;padding-top:10px;border-top:1px solid #ddd">
         <label style="display:block;font-weight:bold;margin-bottom:5px">🔧 管理者確認</label>
-        <select id="confirmManager_${historyIndex}">${managerOptions}</select>
+        <select id="confirmManager_${historyIndex}">${managerOptions(r)}</select>
         <button class="save" style="margin-top:8px;width:100%" onclick="confirmAndExportRecordByIndex(${historyIndex})">✅ 確認・承認する</button>
         ${window.firebaseProfile?.role==='admin'&&!r.managerConfirmedAt?`<button type="button" class="clear" style="margin-top:8px;width:100%" onclick="window.InspectionCorrectionUI.begin(${historyIndex})">この記録を訂正</button>`:''}
         <button type="button" class="clear" style="margin-top:8px;width:100%" onclick="deleteHistoryRecord(${historyIndex})">🗑️ この点検記録を消去</button>
