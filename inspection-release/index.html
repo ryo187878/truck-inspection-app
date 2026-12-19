@@ -1338,21 +1338,24 @@ main:has(#dispatchMasterPage.active){max-width:1700px}
     return project;
   }
   function inspectionSDK(){return {doc,getDoc,runTransaction,serverTimestamp,authUid:firebaseAuth.currentUser?.uid||null};}
-  async function loadBoundedInspectionSnapshot(s,db,path,c,o,guard){
+  async function loadBoundedInspectionSnapshot(s,db,path,c,o,guard,range=null){
+    if(range&&!inspectionValidRange(range))throw Error('点検日の取得条件を確認してください。');
     const rows=[],seen=new Set();let cursor=null;
     for(let page=0;page<101;page++){
       guard();
-      const q=s.query(s.collection(db,path),s.orderBy(s.documentId()),...(cursor?[s.startAfter(cursor)]:[]),s.limit(50));
+      const constraints=range?[s.where('date','>=',range.from),s.where('date','<',range.endExclusive),s.orderBy('date')]:[s.orderBy(s.documentId())];
+      const q=s.query(s.collection(db,path),...constraints,...(cursor?[s.startAfter(cursor)]:[]),s.limit(50));
       const snap=await s.getDocsFromServer(q);guard();
       if(snap.metadata.fromCache||snap.docs.length>50)throw Error('最新の点検記録を確認できません。');
       for(const d of snap.docs){
         const raw=d.data(),id=d.id;
         if(typeof id!=='string'||!id||seen.has(id)||rows.length>=5000)throw Error('点検記録の取得範囲を確認してください。');
+        if(range&&!inspectionDateInRange(raw.date,range))throw Error('取得した点検日が指定期間外です。');
         if(Object.hasOwn(raw,'id')&&raw.id!==id)throw Error('点検記録IDの整合性を確認してください。');
         if((Object.hasOwn(raw,'companyId')&&raw.companyId!==c)||(Object.hasOwn(raw,'officeId')&&raw.officeId!==o))throw Error('点検記録の所属を確認してください。');
         seen.add(id);rows.push({...raw,id});cursor=d;
       }
-      if(snap.docs.length<50)return rows;
+      if(snap.docs.length<50)return range?rows.sort((a,b)=>inspectionCompareIds(a.id,b.id)):rows;
     }
     throw Error('点検記録の取得上限に達しました。');
   }
@@ -1408,11 +1411,11 @@ main:has(#dispatchMasterPage.active){max-width:1700px}
       const guard=()=>{if(!window.firebaseReady||window.firebaseProfile?.role!=='admin'||window.firebaseUser?.uid!==token.uid||CLOUD_COMPANY!==token.companyId||CLOUD_OFFICE!==token.officeId)throw Error('訂正対象の認証または所属が変わりました。');checkSession();};
       guard();return window.TraselicInspectionCorrection.save(window.TramoInspectionUnique,inspectionSDK(),firestoreDb,token,changes,guard);
     },
-    async loadRecords(){
+    async loadRecords(range=null){
       if(!window.firebaseReady||window.firebaseProfile?.role!=='admin')throw Error('管理者の認証を確認してください。');
       const scope=inspectionUiScope(),epoch=window.inspectionUiEpoch,c=CLOUD_COMPANY,o=CLOUD_OFFICE,path=CLOUD_COLLECTION;
       const guard=()=>{if(!scope||!window.firebaseReady||window.firebaseProfile?.role!=='admin'||inspectionUiScope()!==scope||window.inspectionUiEpoch!==epoch||CLOUD_COMPANY!==c||CLOUD_OFFICE!==o)throw Error('点検記録の所属が変わりました。');};
-      return loadBoundedInspectionSnapshot({query,collection,orderBy,documentId,startAfter,limit,getDocsFromServer},firestoreDb,path,c,o,guard);
+      return loadBoundedInspectionSnapshot({query,collection,where,orderBy,documentId,startAfter,limit,getDocsFromServer},firestoreDb,path,c,o,guard,range);
     },
     async migrateLocal(records){
       if(records?.length)throw Error('旧ローカル記録の自動移行は禁止です。原本照合・管理者レビューが必要です。');
@@ -1580,6 +1583,7 @@ main:has(#dispatchMasterPage.active){max-width:1700px}
       const g=await loadBoardRecords(CLOUD_DISPATCH_COLLECTION,true),c=await loadContainerRecords();
       dispatchRecords=g;containerDispatchRecords=c;
       renderDispatch();renderDispatchMaster();renderContainerDispatch();
+      return {general:g,container:c};
     },
     async saveDispatchRecord(record, options = {}){
       if(!window.firebaseReady || !["admin","driver"].includes(window.firebaseProfile?.role)) throw new Error("配車を変更する権限がありません。");
@@ -1836,12 +1840,13 @@ async function syncAfterLogin(profile){
 
     // 管理者も現在の会社・営業所のクラウド記録だけを採用する。
     // 旧仕様のローカル→クラウド自動移行は、別会社への混入防止のため行わない。
-    const cloud = await window.firebaseCloud.loadRecords();guard();
-    // 管理者ログイン時に当日分のヤマト固定3台を作成してから配車データを読み込む。
-    // 日付またぎ時も上の30秒監視から同じ処理が呼ばれる。
-    await window.firebaseCloud.refreshDispatchBoards();
-    const cloudDispatch=await window.firebaseCloud.loadDispatchRecords();
-    const cloudContainerDispatch=await window.firebaseCloud.loadContainerDispatchRecords();
+    // 点検の全履歴は②・③を最初に開いた時に取得する。①だけの利用時には全件を読まない。
+    localStorage.setItem("truck_inspection_records_v1", "[]");
+    localStorage.setItem("truck_inspection_saved_v1", "[]");
+    // 配車ボードの更新が取得した同一結果を使用し、二重取得しない。
+    const boards=await window.firebaseCloud.refreshDispatchBoards();guard();
+    const cloudDispatch=boards.general;
+    const cloudContainerDispatch=boards.container;
     dispatchRecords=cloudDispatch;containerDispatchRecords=cloudContainerDispatch;
     caseRecords=await window.firebaseCloud.loadCases();
     window.cloudDispatchRecords=cloudDispatch;
@@ -1850,21 +1855,10 @@ async function syncAfterLogin(profile){
     containerDispatchRecords=cloudContainerDispatch;
     renderDispatch(); renderContainerDispatch(); renderContainerHistory(); renderDispatchMaster();
     guard();
-    const currentTenantRecords = cloud.filter(r =>
-      r && r.id &&
-      (!r.companyId || String(r.companyId)===String(CLOUD_COMPANY)) &&
-      (!r.officeId || String(r.officeId)===String(CLOUD_OFFICE))
-    );
-    localStorage.setItem("truck_inspection_records_v1", JSON.stringify(currentTenantRecords));
-    const formalSaved = currentTenantRecords
-      .filter(r=>r && r.managerConfirmedAt && !r.deletedAt)
-      .map(r=>JSON.parse(JSON.stringify(r)));
-    localStorage.setItem("truck_inspection_saved_v1", JSON.stringify(formalSaved));
-
     if(typeof renderMasters === "function") renderMasters();
     if(typeof renderRecords === "function") renderRecords();
     if(typeof renderSavedRecords === "function") renderSavedRecords();
-    cloudStatus(`☁️ Firebase：接続済み（${currentTenantRecords.length}件）`, "ok");
+    cloudStatus("☁️ Firebase：接続済み", "ok");
   }
   const loginButton=document.getElementById("loginButton");
   const loginEmail=document.getElementById("loginEmail");
@@ -2016,6 +2010,7 @@ async function syncAfterLogin(profile){
       startTodayVehicleWatch();
       authGate.classList.add("auth-hidden");
       authError.textContent="";
+      if(profile.role==='admin'&&(document.getElementById('recordsPage')?.classList.contains('active')||document.getElementById('savedRecordsPage')?.classList.contains('active'))) inspectionOpenHistoryView();
     }catch(e){
       if(!currentAuth())return;
       console.error(e);
@@ -2627,11 +2622,7 @@ function showPage(page,btn){
   document.getElementById(page+"Page").classList.add("active");
   btn.classList.add("active");
   document.querySelector(".actions").style.display=page==="inspection"?"block":"none";
-  if(page==="records") renderRecords();
-  if(page==="savedRecords"){
-    renderSavedRecords();
-    refreshSavedRecordsFromCloud();
-  }
+  if(page==="records"||page==="savedRecords") inspectionOpenHistoryView();
   if(page==="master") renderMasters();
   if(page==="dispatch") renderDispatch();
   if(page==="container") renderContainerDispatch();
@@ -5001,6 +4992,7 @@ function renderRecords(){
   const all=getRecords();
   // Excel出力済みの記録は履歴一覧からだけ非表示。元データはlocalStorageに残す。
   const root=document.getElementById("recordList");
+  if(!inspectionHistoryReadGate(root,'inspectionPendingRefresh'))return;
   let view;try{view=InspectionLocalHistoryView.rows(all);InspectionLocalHistoryView.controls(view);}catch(e){root.textContent=e.message;return;}
   const arr=view.records;
   if(!arr.length){root.innerHTML='<div class="small">保存された点検記録はありません。</div>';return;}
@@ -5035,7 +5027,7 @@ function renderRecords(){
         <label style="display:block;font-weight:bold;margin-bottom:5px">🔧 管理者確認</label>
         <select id="confirmManager_${historyIndex}">${managerOptions(r)}</select>
         <button class="save" style="margin-top:8px;width:100%" onclick="confirmAndExportRecordByIndex(${historyIndex})">✅ 確認・承認する</button>
-        ${window.firebaseProfile?.role==='admin'&&!r.managerConfirmedAt?`<button type="button" class="clear" style="margin-top:8px;width:100%" onclick="window.InspectionCorrectionUI.begin(${historyIndex})">この記録を訂正</button>`:''}
+        ${window.firebaseProfile?.role==='admin'&&!r.managerConfirmedAt?`<button type="button" class="clear" style="margin-top:8px;width:100%" onclick="inspectionBeginCorrection(${historyIndex})">この記録を訂正</button>`:''}
         <button type="button" class="clear" style="margin-top:8px;width:100%" onclick="deleteHistoryRecord(${historyIndex})">🗑️ この点検記録を消去</button>
       </div>
     </div>`;
@@ -5068,8 +5060,8 @@ function renderSavedRecords(){
     .trim()
     .toLowerCase();
 
+  if(!inspectionHistoryReadGate(root,'inspectionSavedRefresh'))return;
   let saved;try{saved=getSavedRecords();}catch(e){root.textContent=e.message;return;}
-  let refresh=document.getElementById('inspectionSavedRefresh');if(!refresh){refresh=document.createElement('button');refresh.type='button';refresh.id='inspectionSavedRefresh';refresh.textContent='最新の点検記録を取得';refresh.onclick=refreshSavedInspectionView;root.before(refresh);}refresh.hidden=!window.firebaseReady||window.firebaseProfile?.role!=='admin';
   const arr=saved
     .filter(r=>{
       if(!q) return true;
@@ -5201,6 +5193,7 @@ async function deleteSavedInspectionRecord(button){
   finally{savedInspectionDeletePending.delete(pending);button.disabled=false;}
 }
 async function deleteHistoryRecord(index,expectedSavedId){
+  if(!inspectionHistoryReady()){alert('点検記録の一覧が変わりました。最新の点検記録を取得してください。');return;}
   if(!window.firebaseReady||window.firebaseProfile?.role!=='admin'||!inspectionUiScope()){alert('管理者の認証と所属を確認してください。');return;}
   const records=getRecords();
   if(!Number.isInteger(index) || index<0 || index>=records.length){
@@ -5250,6 +5243,7 @@ function deleteRecord(id){
 }
 
 async function confirmAndExportRecordByIndex(index){
+  if(!inspectionHistoryReady()){alert('点検記録の一覧が変わりました。最新の点検記録を取得してください。');return;}
   if(!window.firebaseReady||window.firebaseProfile?.role!=='admin'||!inspectionUiScope()){alert('管理者の認証と所属を確認してください。');return;}
   const records=getRecords();
   if(!Number.isInteger(index) || index<0 || index>=records.length){
@@ -5614,7 +5608,7 @@ function inspectionUiScope(){return window.firebaseUser?.uid&&window.firebasePro
 function inspectionDraftFingerprint(){return JSON.stringify({fields:Object.fromEntries(['date','vehicleSelect','driverSelect','vehicle','driver','overall','abnormal','previous','today','managerConfirmPerson','shakenConfirm'].map(id=>{const e=document.getElementById(id);return[id,e?{value:e.value,checked:!!e.checked}:null];})),results,driverChangeMode,previousDriverReport});}
 function inspectionClearResultsOnly(){Object.keys(results).forEach(k=>delete results[k]);requireItem18=false;document.querySelectorAll('.result button').forEach(b=>b.classList.remove('active'));for(const id of ['overall','abnormal','previous','today'])document.getElementById(id).value='';if(typeof updateProgress==='function')updateProgress();window.InspectionDraftSession?.hold();}
 function inspectionDisplayUnique(rows){const seen=new Map();return rows.filter(r=>{const id=typeof r.id==='string'&&r.id.trim()?r.id:null;if(!id)return true;if(!seen.has(id)){seen.set(id,r);return true;}if(JSON.stringify(window.TramoInspectionUnique.canonical(seen.get(id)))!==JSON.stringify(window.TramoInspectionUnique.canonical(r)))throw Error('同一IDの内容が不一致です。正本照合まで履歴操作を停止します。');return false;});}
-function inspectionApplyAck(record){const rows=getRecords(),id=String(record.id||'');if(!id)throw Error('ACKに記録IDがありません。');let found=false;for(let i=0;i<rows.length;i++)if(String(rows[i].id||'')===id){rows[i]={...record};found=true;}if(!found)rows.push(record);localStorage.setItem(key,JSON.stringify(rows));if(window.TramoInspectionHistory?.refresh)window.TramoInspectionHistory.refresh();else{renderRecords();renderSavedRecords();}}
+function inspectionApplyAck(record){const full=inspectionHistoryReady(),rows=getRecords(),id=String(record.id||'');if(!id)throw Error('ACKに記録IDがありません。');let found=false;for(let i=0;i<rows.length;i++)if(String(rows[i].id||'')===id){rows[i]={...record};found=true;}if(!found)rows.push(record);localStorage.setItem(key,JSON.stringify(rows));if(full)inspectionHistorySnapshot.raw=localStorage.getItem(key);if(window.TramoInspectionHistory?.refresh)window.TramoInspectionHistory.refresh();else{renderRecords();renderSavedRecords();}}
 function validateInspectionCorrection(record){
   if(!record.vehicle || !record.driver){alert("車両番号と点検実施者を入力してください。");return}
   if(!record.overall){alert("点検結果・確認事項の「総合判定」を選択してください。");return;}
@@ -5721,7 +5715,7 @@ async function saveRecord(){
     window.TramoInspectionUnique.complete(scope);
     if(String(stored.managerConfirmedBy||"")!==managerChoice.name)throw Object.assign(Error('点検記録は保存済みですが整備管理者の保存結果が一致しません。再保存せず履歴を確認してください。'),{code:'inspection/manager-ack-mismatch'});
     notice.success(attempt);
-    document.getElementById('status').textContent='☁️ Firebaseへ保存しました（累計 '+getRecords().length+' 件）／整備管理者：'+(managerChoice.name||'未選択');
+    document.getElementById('status').textContent='☁️ Firebaseへ保存しました／整備管理者：'+(managerChoice.name||'未選択');
     if(captured===inspectionDraftFingerprint()){resetAfterSave();window.InspectionDraftSession?.hold();window.scrollTo({top:0,behavior:'smooth'});}
   }catch(e){
     if(!same())return;
@@ -5733,7 +5727,7 @@ async function saveRecord(){
         if(document.getElementById('inspectionPage')?.classList.contains('active'))window.scrollTo({top:0,behavior:'smooth'});
       }});
     }else{
-      const message=e.code==='inspection/manager-ack-mismatch'?e.message:cloudSaved?'保存は完了していますが端末反映を確認できません。入力を保持しています。履歴を確認してください。':(e.message||'保存に失敗しました。入力内容は保持しています。');
+      const message=e.code==='inspection/manager-ack-mismatch'?e.message:cloudSaved?'保存は完了していますが端末反映を確認できません。入力を保持しています。履歴を確認してください。':(e.code==='resource-exhausted'||e.code==='firestore/resource-exhausted'?'クラウドの利用上限に達しました。保存結果は未確定です。入力内容を保持しています。利用再開後に履歴を確認してください。':(e.message||'保存に失敗しました。入力内容は保持しています。'));
       document.getElementById('status').textContent=message;notice.failure(attempt,message);
     }
   }finally{notice.finish(attempt);}
@@ -5908,7 +5902,9 @@ function populateManagerSelect({preserveSelection=true}={}){
   if(selected&&managers.filter(m=>m.name===selected).length===1) el.value=selected;
 }
 
-function exportExcel(){return inspectionFreshReport(()=>JSON.stringify(['excelFrom','excelTo','excelVehicle'].map(id=>document.getElementById(id)?.value||'')),exportExcelFromSnapshot);}
+function exportExcel(){return inspectionFreshReport(()=>JSON.stringify(['excelFrom','excelTo','excelVehicle'].map(id=>document.getElementById(id)?.value||'')),exportExcelFromSnapshot,choice=>{
+ const [from,to]=JSON.parse(choice);return from&&to?inspectionDateRange(from,to):null;
+});}
 function exportExcelFromSnapshot(records){
   const from=(document.getElementById("excelFrom")||{}).value||"";
   const to=(document.getElementById("excelTo")||{}).value||"";
@@ -6137,8 +6133,54 @@ function inspectionFormalRows(rows){
  }
  return found;
 }
+// 全件読取は管理者の履歴表示のみ。Excelは常にサーバー正本を選択期間で照合する。
+function inspectionValidDate(s){return typeof s==='string'&&/^\d{4}-\d{2}-\d{2}$/.test(s)&&Number.isFinite(Date.parse(s+'T00:00:00Z'))&&new Date(s+'T00:00:00Z').toISOString().slice(0,10)===s;}
+function inspectionDateRange(from,to){
+ if(!inspectionValidDate(from)||!inspectionValidDate(to)||from>to)throw Error('開始日・終了日を確認してください。');
+ const d=new Date(to+'T00:00:00Z');d.setUTCDate(d.getUTCDate()+1);
+ const endExclusive=d.toISOString().slice(0,10);if(!inspectionValidDate(endExclusive))throw Error('終了日を確認してください。');
+ return {from,to,endExclusive};
+}
+function inspectionValidRange(r){try{return !!r&&r.endExclusive===inspectionDateRange(r.from,r.to).endExclusive;}catch{return false;}}
+function inspectionDateInRange(date,range){return !range||(typeof date==='string'&&date.slice(0,10)>=range.from&&date.slice(0,10)<=range.to);}
+function inspectionCompareIds(a,b){const x=new TextEncoder().encode(a),y=new TextEncoder().encode(b);for(let i=0;i<Math.min(x.length,y.length);i++)if(x[i]!==y[i])return x[i]-y[i];return x.length-y.length;}
+const INSPECTION_VIEW_REUSE_MS=60000;
+let inspectionHistorySnapshot=null;
+function inspectionHistoryReady(){
+ const p=inspectionHistorySnapshot;
+ return !!(p&&p.scope===inspectionUiScope()&&p.epoch===(window.inspectionUiEpoch||0)&&window.firebaseReady&&window.firebaseProfile?.role==='admin'&&p.raw===localStorage.getItem(key));
+}
+function inspectionHistoryReadGate(root,id){
+ const admin=!!(window.firebaseReady&&window.firebaseProfile?.role==='admin'&&inspectionUiScope());
+ let button=document.getElementById(id);
+ if(!button){button=document.createElement('button');button.type='button';button.id=id;button.textContent='最新の点検記録を取得';button.onclick=refreshSavedInspectionView;root.before(button);}
+ button.hidden=!admin;
+ let status=document.getElementById(id+'Status');
+ if(!status){status=document.createElement('div');status.id=id+'Status';status.className='small';status.setAttribute('role','status');root.before(status);}
+ status.hidden=!admin;
+ const ready=inspectionHistoryReady();
+ status.textContent=!admin?'':ready?'最終取得：'+new Date(inspectionHistorySnapshot.at).toLocaleTimeString('ja-JP'):'履歴未取得です。最新の点検記録を取得してください。';
+ if(!admin||!ready){
+   const controls=document.getElementById('inspectionLocalHistoryControls');if(id==='inspectionPendingRefresh'&&controls)controls.hidden=true;
+   root.textContent=admin?'点検記録はまだ取得していません。':'管理者の認証を確認してください。';return false;
+ }
+ return true;
+}
+function inspectionBeginCorrection(index){
+ if(!inspectionHistoryReady()){alert('点検記録の一覧が変わりました。最新の点検記録を取得してください。');return;}
+ window.InspectionCorrectionUI.begin(index);
+}
+window.addEventListener('storage',event=>{
+ if(event.key===key&&window.firebaseReady&&window.firebaseProfile?.role==='admin'){renderRecords();renderSavedRecords();}
+});
+function inspectionOpenHistoryView(){
+ renderRecords();renderSavedRecords();
+ if(!window.firebaseReady||window.firebaseProfile?.role!=='admin'||!inspectionUiScope())return;
+ const p=inspectionHistorySnapshot,age=inspectionHistoryReady()?Date.now()-p.at:Infinity;
+ if(age<0||age>=INSPECTION_VIEW_REUSE_MS)return refreshSavedInspectionView();
+}
 let inspectionReportBusy=null;
-async function inspectionFreshReport(readSelection,consume){
+async function inspectionFreshReport(readSelection,consume,rangeOf=null){
  const scope=inspectionUiScope(),epoch=window.inspectionUiEpoch||0;
  const same=()=>scope&&window.firebaseReady&&window.firebaseProfile?.role==='admin'&&inspectionUiScope()===scope&&(window.inspectionUiEpoch||0)===epoch;
  if(!same()){alert('管理者の認証と所属を確認してください。');return;}
@@ -6146,18 +6188,22 @@ async function inspectionFreshReport(readSelection,consume){
  const ticket={scope,epoch};inspectionReportBusy=ticket;
  try{
   const choice=readSelection(),before=localStorage.getItem(key);
-  const rows=await window.firebaseCloud.loadRecords();if(!same())return;
+  const range=rangeOf?rangeOf(choice):null;
+  const rows=await window.firebaseCloud.loadRecords(range);if(!same())return;
   if(before!==localStorage.getItem(key)||choice!==readSelection())throw Error('取得中に記録または出力条件が変わりました。再度実行してください。');
   const formal=inspectionFormalRows(rows),ids=new Set(rows.map(r=>r.id));
   // Never silently omit a known local formal record that is absent from server results.
-  if(inspectionFormalRows(JSON.parse(before||'[]')).some(r=>!ids.has(r.id)))throw Error('クラウドに存在しない保存済み記録があります。原本照合まで停止します。');
+  if(inspectionFormalRows(JSON.parse(before||'[]')).some(r=>inspectionDateInRange(r.date,range)&&!ids.has(r.id)))throw Error('クラウドに存在しない保存済み記録があります。原本照合まで停止します。');
   return consume(formal,rows);
  }catch(e){if(same())alert('最新の点検記録を取得できません。'+e.message);}
  finally{if(inspectionReportBusy===ticket)inspectionReportBusy=null;}
 }
 function refreshSavedInspectionView(){return inspectionFreshReport(()=>'',(formal,rows)=>{
  // Single authoritative record cache; saved view is derived, not a separately mutable copy.
- localStorage.setItem(key,JSON.stringify(rows));renderRecords();renderSavedRecords();
+ localStorage.setItem(key,JSON.stringify(rows));
+ saveSavedRecords(formal);
+ inspectionHistorySnapshot={scope:inspectionUiScope(),epoch:window.inspectionUiEpoch||0,at:Date.now(),raw:localStorage.getItem(key)};
+ renderRecords();renderSavedRecords();
 });}
 
 function uniqueRecordsForExports(){
@@ -6279,7 +6325,9 @@ function inspectionPrintLayout(title,widths,rows,sheetName){
   };
 }
 
-function exportDailyPrintExcel(){return inspectionFreshReport(()=>JSON.stringify([document.getElementById("dailyPrintDate")?.value||""]), exportDailyPrintExcelFromSnapshot);}
+function exportDailyPrintExcel(){return inspectionFreshReport(()=>JSON.stringify([document.getElementById("dailyPrintDate")?.value||""]), exportDailyPrintExcelFromSnapshot,choice=>{
+ const [day]=JSON.parse(choice);if(!day)throw Error('印刷日を選択してください。');return inspectionDateRange(day,day);
+});}
 function exportDailyPrintExcelFromSnapshot(formalRows){if(!(window.firebaseReady && window.firebaseProfile?.role === 'admin' && !!window.firebaseProfile?.companyId && !!window.firebaseProfile?.officeId)){alert('帳票出力の権限がありません。');return;}
   const target=(document.getElementById("dailyPrintDate")||{}).value||"";
   if(!target){alert("印刷日を選択してください。");return;}
@@ -6409,7 +6457,13 @@ function exportDailyPrintExcelFromSnapshot(formalRows){if(!(window.firebaseReady
 }
 
 
-function exportMonthlyPrintExcel(){return inspectionFreshReport(()=>JSON.stringify([document.getElementById("monthlyPrintMonth")?.value||""]), exportMonthlyPrintExcelFromSnapshot);}
+function exportMonthlyPrintExcel(){return inspectionFreshReport(()=>JSON.stringify([document.getElementById("monthlyPrintMonth")?.value||""]), exportMonthlyPrintExcelFromSnapshot,choice=>{
+ const [month]=JSON.parse(choice);
+ if(!/^\d{4}-\d{2}$/.test(month||''))throw Error('対象月を選択してください。');
+ const from=month+'-01';if(!inspectionValidDate(from))throw Error('対象月を確認してください。');
+ const d=new Date(from+'T00:00:00Z');d.setUTCMonth(d.getUTCMonth()+1,0);
+ return inspectionDateRange(from,d.toISOString().slice(0,10));
+});}
 function exportMonthlyPrintExcelFromSnapshot(formalRows){if(!(window.firebaseReady && window.firebaseProfile?.role === 'admin' && !!window.firebaseProfile?.companyId && !!window.firebaseProfile?.officeId)){alert('帳票出力の権限がありません。');return;}
   const month=(document.getElementById("monthlyPrintMonth")||{}).value||"";
   if(!month){alert("対象月を選択してください。");return;}
