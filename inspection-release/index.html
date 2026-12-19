@@ -5728,7 +5728,10 @@ async function saveRecord(){
     if(!cloudSaved&&e.code==='inspection/duplicate'){
       window.TramoInspectionUnique.complete(scope);
       document.getElementById('status').textContent=notice.DUPLICATE_MESSAGE;
-      notice.duplicate(attempt,{unchanged:()=>same()&&captured===inspectionDraftFingerprint(),clear:inspectionClearResultsOnly});
+      notice.duplicate(attempt,{unchanged:()=>same()&&captured===inspectionDraftFingerprint(),clear:()=>{
+        inspectionClearResultsOnly();
+        if(document.getElementById('inspectionPage')?.classList.contains('active'))window.scrollTo({top:0,behavior:'smooth'});
+      }});
     }else{
       const message=e.code==='inspection/manager-ack-mismatch'?e.message:cloudSaved?'保存は完了していますが端末反映を確認できません。入力を保持しています。履歴を確認してください。':(e.message||'保存に失敗しました。入力内容は保持しています。');
       document.getElementById('status').textContent=message;notice.failure(attempt,message);
